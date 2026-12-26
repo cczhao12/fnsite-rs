@@ -1,0 +1,16 @@
+[PASS] musl 纯静态 ELF（ldd: statically linked）
+[PASS] run+core 两进程模型与 socket 权限（core.sock 0600 / app.sock 0666）
+[PASS] SO_PEERCRED 拒绝普通 uid 直连 app.sock，缺网关 X-Trim 头 403
+[PASS] 非管理员 GET 200 / 写 403；自签 localhost+泛域证书成功
+[PASS] 非管理员导出私钥被拒绝（403，确认过的收紧项）
+[PASS] 导出 confirm 二次确认、zip 三件套、no-store、审计与根 CA PEM 下载
+[PASS] openssl RSA/EC 四种 PEM 导入、错钥/加密私钥/缺 SAN 拒绝与密钥权限
+[PASS] 站点字段严格拒绝、host:port 冲突、by-host upsert、dry_run、pinned 证书保护
+[PASS] 热加载 core PID 不变、25 次变更 10 快照、restore、未知命令、注入抹除 state.discard
+[PASS] 日志清空只截断不删文件且写 logs.clear 审计
+[PASS] core 崩溃自愈（11180 -> 11328）且 run PID 不变
+[PASS] run.lock 单实例拦截第二个 run（提示已有实例、保留首个实例）
+[PASS] run 被 kill -9 后 core 自退（耗时 1.40s 测量窗内）
+[PASS] SIGTERM 优雅退出（rc=0）且 core.sock 已清理
+
+ALL M1 BLACKBOX CHECKS PASSED (14 groups)

@@ -1,0 +1,10 @@
+# Third-party notices
+
+## Upstream Site Station / fnsite
+- Origin: https://github.com/cczhao12/fnsite and upstream Site Station (Apache-2.0).
+- Changed for fnSite Rust rewrite: backend rewritten in Rust; behavior contracts, state schema,
+  security boundaries and process model aligned to upstream fnSite (commit 99ddb6a).
+- No endorsement by upstream authors is implied.
+
+## Rust crates
+Used crates retain their respective MIT/Apache-2.0 licenses; see Cargo.lock and crate metadata.
