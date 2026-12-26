@@ -52,8 +52,12 @@ pub fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
 pub fn set_mode(_path: &Path, _mode: u32) -> Result<(), String> { Ok(()) }
 
 pub fn mkdir_mode(path: &Path, mode: u32) -> Result<(), String> {
+    // 对齐 Go os.MkdirAll：已存在的目录不强制 chmod（fnOS 的 TRIM_PKGVAR 顶层目录可能属 root，
+    // 非 root 的 core/admin 对已存在目录 chmod 会报 EPERM，且没有必要改它的权限）
+    if path.is_dir() { return Ok(()); }
     fs::create_dir_all(path).map_err(|e| format!("创建目录 {} 失败：{}", path.display(), e))?;
-    set_mode(path, mode)
+    let _ = set_mode(path, mode);
+    Ok(())
 }
 
 pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
@@ -97,5 +101,25 @@ mod tests {
         assert!(!valid_secret_id(""));
         let b = vec![1u8, 254, 16];
         assert_eq!(hex_decode(&hex_encode(&b)).unwrap(), b);
+    }
+
+    #[test]
+    fn mkdir_mode_preserves_existing_dir_permissions() {
+        let base = std::env::temp_dir().join(format!("fnsite-mkdir-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let d = base.join("existing");
+        fs::create_dir_all(&d).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+            mkdir_mode(&d, 0o700).unwrap();
+            assert_eq!(fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o755);
+            let sub = d.join("newsub");
+            mkdir_mode(&sub, 0o700).unwrap();
+            assert_eq!(fs::metadata(&sub).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }
