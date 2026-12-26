@@ -321,12 +321,36 @@ fn with_port(s: &str, default_port: u16) -> String {
     if s.parse::<std::net::SocketAddr>().is_ok() { s.to_string() } else { format!("{}:{}", s, default_port) }
 }
 
-pub fn default_resolvers() -> Vec<String> {
-    if let Ok(v) = std::env::var("FNSITE_DNS_RESOLVERS") {
-        let list: Vec<String> = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-        if !list.is_empty() { return list; }
+/// 从 /etc/resolv.conf 提取 nameserver（忽略注释行），对齐 Go solver.go 的 systemResolvers。
+pub fn resolvers_from_resolv_conf(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        if it.next() == Some("nameserver") {
+            if let Some(ns) = it.next().filter(|s| !s.is_empty() && !s.starts_with('#')) {
+                let item = ns.to_string();
+                if !out.contains(&item) { out.push(item); }
+            }
+        }
     }
-    vec!["223.5.5.5".into(), "223.6.6.6".into(), "119.29.29.29".into(), "1.1.1.1".into()]
+    out
+}
+
+/// 顺序对齐 Go Resolvers()：显式配置 + /etc/resolv.conf + 内置公共 DNS，去重保序。
+/// NAS 常把 53 劫持到本地 AdGuard 或封公共 DNS 出站，合并系统 DNS 可避免误报“找不到 DNS 区域”（履历坑 #4）。
+pub fn merge_resolvers(configured: Option<&str>, resolv_conf: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |s: &str| { let t = s.trim().to_string(); if !t.is_empty() && !out.contains(&t) { out.push(t); } };
+    if let Some(v) = configured { for part in v.split(',') { push(part); } }
+    for ns in resolvers_from_resolv_conf(resolv_conf) { push(&ns); }
+    for d in ["223.5.5.5", "223.6.6.6", "119.29.29.29", "1.1.1.1"] { push(d); }
+    out
+}
+
+pub fn default_resolvers() -> Vec<String> {
+    let configured = std::env::var("FNSITE_DNS_RESOLVERS").ok();
+    let resolv_conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    merge_resolvers(configured.as_deref(), &resolv_conf)
 }
 
 pub async fn dns_query_udp(server_addr: &str, name: &str, rtype: RecordType) -> Result<Message, String> {
@@ -402,30 +426,55 @@ fn txt_values(msg: &Message) -> Vec<String> {
     out
 }
 
+/// 权威服务器投票规则（对齐 Go dnscheck.go present）：
+/// 查询失败/不可达的服务器不算数（None 跳过）；有回应的服务器（Some）必须全部包含 expected；
+/// 且至少有一台权威服务器回应。绝不允许“随便一台查到就返回”。
+pub fn quorum_present(results: &[Option<Vec<String>>], expected: &str) -> bool {
+    let mut answered = 0usize;
+    for r in results {
+        if let Some(vals) = r {
+            answered += 1;
+            if !vals.iter().any(|v| v == expected) { return false; }
+        }
+    }
+    answered > 0
+}
+
 pub async fn wait_for_txt(fqdn: &str, expected: &str, timeout_secs: u64) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let resolvers = default_resolvers();
+    let mut servers: Vec<String> = Vec::new();
     loop {
-        let mut servers: Vec<String> = Vec::new();
-        if let Ok(zone) = find_zone_via(fqdn, &resolvers).await {
-            if let Ok(ns_msg) = dns_query_udp(&resolvers[0], &zone, RecordType::NS).await {
-                for r in ns_msg.answers() {
-                    if let Some(RData::NS(ns)) = r.data() {
-                        let ns_name = ns.to_string();
-                        if let Ok(a_msg) = dns_query_udp(&resolvers[0], ns_name.trim_end_matches('.'), RecordType::A).await {
-                            for ar in a_msg.answers() { if let Some(RData::A(ip)) = ar.data() { servers.push(format!("{}:53", ip.0)); } }
+        if servers.is_empty() {
+            if let Ok(zone) = find_zone_via(fqdn, &resolvers).await {
+                if let Ok(ns_msg) = dns_query_udp(&resolvers[0], &zone, RecordType::NS).await {
+                    for r in ns_msg.answers() {
+                        if let Some(RData::NS(ns)) = r.data() {
+                            let ns_name = ns.to_string();
+                            if let Ok(a_msg) = dns_query_udp(&resolvers[0], ns_name.trim_end_matches('.'), RecordType::A).await {
+                                for ar in a_msg.answers() { if let Some(RData::A(ip)) = ar.data() { servers.push(format!("{}:53", ip.0)); } }
+                            }
                         }
                     }
                 }
             }
+            servers.sort(); servers.dedup();
+            if servers.is_empty() { servers = resolvers.iter().map(|r| with_port(r, 53)).collect(); servers.dedup(); }
         }
-        if servers.is_empty() { servers = resolvers.iter().map(|r| with_port(r, 53)).collect(); }
+        // 每一轮同时采集所有权威服务器的结果再统一判定，未达成一致则等下一轮
+        let mut results: Vec<Option<Vec<String>>> = Vec::with_capacity(servers.len());
         for s in &servers {
-            if let Ok(m) = dns_query_tcp(s, fqdn, RecordType::TXT).await { if txt_values(&m).iter().any(|v| v == expected) { return Ok(()); } }
-            if let Ok(m) = dns_query_udp(s, fqdn, RecordType::TXT).await { if txt_values(&m).iter().any(|v| v == expected) { return Ok(()); } }
+            match dns_query_tcp(s, fqdn, RecordType::TXT).await {
+                Ok(m) => results.push(Some(txt_values(&m))),
+                Err(_) => match dns_query_udp(s, fqdn, RecordType::TXT).await {
+                    Ok(m) => results.push(Some(txt_values(&m))),
+                    Err(_) => results.push(None),
+                },
+            }
         }
+        if quorum_present(&results, expected) { return Ok(()); }
         if Instant::now() >= deadline { return Err(format!("等待 TXT {} 在 DNS 生效超时（值 {}）", fqdn, expected)); }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
     }
 }
 
@@ -508,5 +557,26 @@ mod tests {
         let m = dns_query_udp(&addr, "_acme-challenge.example.com", RecordType::TXT).await.unwrap();
         assert_eq!(txt_values(&m), vec!["hello-acme".to_string()]);
         h.await.unwrap();
+    }
+
+    #[test]
+    fn resolv_conf_and_merge_resolvers() {
+        let conf = "# comment\nnameserver 127.0.0.1\nnameserver 192.168.6.1\nnameserver 127.0.0.1\n  # nameserver 9.9.9.9\nsearch lan\n";
+        assert_eq!(resolvers_from_resolv_conf(conf), vec!["127.0.0.1".to_string(), "192.168.6.1".to_string()]);
+        let merged = merge_resolvers(Some("1.1.1.1, 127.0.0.1"), conf);
+        assert_eq!(merged[0], "1.1.1.1");
+        assert!(merged.contains(&"127.0.0.1".to_string()) && merged.contains(&"192.168.6.1".to_string()) && merged.contains(&"223.5.5.5".to_string()));
+        assert_eq!(merged.iter().filter(|x| x.as_str() == "127.0.0.1").count(), 1, "解析器去重");
+    }
+
+    #[test]
+    fn authoritative_quorum_rules_match_go() {
+        let hit = || Some(vec!["val1".to_string(), "other".to_string()]);
+        let miss = || Some(vec!["old".to_string()]);
+        assert!(quorum_present(&[hit(), hit()], "val1"));
+        assert!(quorum_present(&[None, hit()], "val1"), "连不上的 NS 不算数，但有回应的必须命中");
+        assert!(!quorum_present(&[None, None], "val1"), "全部不可达不能判成功");
+        assert!(!quorum_present(&[hit(), miss()], "val1"), "只要有一台权威 NS 有回应但未同步到新 TXT 就继续等");
+        assert!(!quorum_present(&[], "val1"));
     }
 }

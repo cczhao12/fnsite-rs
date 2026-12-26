@@ -139,20 +139,30 @@ pub fn spawn_maintenance(app: Arc<AppState>) {
     });
 }
 
+/// 自动续期判定纯函数：
+/// - 失败冷却：只要带着非空 last_error 且最近 1 小时内有更新，一律不自动重试，防止刷爆 CA 失败验证限额；
+/// - valid：未过期且距到期不足 renew_days 天；
+/// - error：只重试 not_after 仍在未来且在 renew_days/2 窗口内的证书（新建即失败的证书 not_after<=now，不会每 30 分钟空转重试）。
+pub fn should_renew_cert(c: &Certificate, now: chrono::DateTime<Utc>, renew_days: i64) -> bool {
+    let days = renew_days.clamp(7, 60);
+    if !c.last_error.is_empty() && (now - c.updated_at) < chrono::Duration::hours(1) { return false; }
+    if c.status == CERT_VALID {
+        return c.not_after > now && c.not_after < now + chrono::Duration::days(days);
+    }
+    if c.status == crate::model::CERT_ERROR {
+        return c.not_after > now && c.not_after < now + chrono::Duration::days(days / 2);
+    }
+    false
+}
+
 async fn renew_due(app: &Arc<AppState>) {
     let Ok((st, _)) = app.store.load() else { return; };
     let now = Utc::now();
     let renew_days = st.settings.renew_days.clamp(7, 60) as i64;
     for c in st.certificates.iter().filter(|c| c.source == SOURCE_ACME) {
-        let days_left = (c.not_after - now).num_hours() / 24;
-        let should = if c.status == CERT_VALID {
-            days_left < renew_days
-        } else if c.status == crate::model::CERT_ERROR {
-            // 已过期超 1 天的 error 不无限重试；剩余不到 renew_days/2 才重试
-            days_left > -1 && days_left < renew_days / 2
-        } else { false };
-        if should {
-            let _ = app.store.events.add(&Event::new("system", "certificate.renew_due", &c.name, &format!("剩余 {} 天，触发续期", days_left), "ok"));
+        if should_renew_cert(c, now, renew_days) {
+            let days_left = ((c.not_after - now).num_seconds() as f64 / 86400.0 * 10.0).round() / 10.0;
+            let _ = app.store.events.add(&Event::new("system", "certificate.renew_due", &c.name, &format!("剩余 {:.1} 天，触发续期", days_left), "ok"));
             crate::m3::enqueue_issue(app, &c.id).await;
         }
     }
@@ -185,5 +195,27 @@ mod tests {
         assert!(!share.join("old.example.com").exists(), "陈旧 .fnsite 目录应被清理");
         assert!(share.join("user-docs/a.txt").exists(), "无标记用户目录绝不可删");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn renew_policy_never_spins_on_fresh_failure_and_respects_cooldown() {
+        let now = Utc::now();
+        let mk = |status: &str, not_after: chrono::DateTime<Utc>, last_error: &str, updated_min_ago: i64| Certificate {
+            id: "c".into(), name: "t".into(), source: SOURCE_ACME.into(), names: vec!["example.com".into()], credential_id: String::new(), ca: String::new(),
+            status: status.into(), not_before: now - chrono::Duration::days(60), not_after, san_actual: vec![], san_ok: false, publish_share: false,
+            last_error: last_error.into(), created_at: now - chrono::Duration::days(60), updated_at: now - chrono::Duration::minutes(updated_min_ago),
+        };
+        // 主证书剩 74 天：不续期
+        assert!(!should_renew_cert(&mk("valid", now + chrono::Duration::days(74), "", 6000), now, 30));
+        // valid 剩 20 天：到窗口内续期
+        assert!(should_renew_cert(&mk("valid", now + chrono::Duration::days(20), "", 6000), now, 30));
+        // 新建失败证书（not_after 约等于创建时间/过去，剩 0 天）：绝不自动空重试
+        assert!(!should_renew_cert(&mk("error", now - chrono::Duration::minutes(10), "ACME 订单未进入 ready 状态", 10), now, 30));
+        assert!(!should_renew_cert(&mk("error", now - chrono::Duration::minutes(10), "ACME 订单未进入 ready 状态", 300), now, 30));
+        // error 但名下还有 10 天后才过期的真证书：冷却未满 1h 不重试，满 1h 后允许重试
+        assert!(!should_renew_cert(&mk("error", now + chrono::Duration::days(10), "boom", 20), now, 30));
+        assert!(should_renew_cert(&mk("error", now + chrono::Duration::days(10), "boom", 70), now, 30));
+        // valid 证书续期失败保留了 last_error 与旧证书有效期：1 小时冷却期内不连续轰炸
+        assert!(!should_renew_cert(&mk("valid", now + chrono::Duration::days(10), "boom", 5), now, 30));
     }
 }
