@@ -1,0 +1,15 @@
+{
+    ".url": {
+        "fnsite.main": {
+            "title": "HTTPS 网关",
+            "icon": "images/icon_{0}.png",
+            "type": "iframe",
+            "protocol": "",
+            "gatewayPrefix": "/app/fnsite",
+            "gatewaySocket": "app.sock",
+            "url": "/app/fnsite/",
+            "allUsers": false,
+            "control": { "accessPerm": "readonly" }
+        }
+    }
+}

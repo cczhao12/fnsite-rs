@@ -1,0 +1,82 @@
+===== smoke.sh =====
+== 启动上游 HTTP 服务（:19190）
+== 启动数据面 core
+== 启动控制面 admin（127.0.0.1:18787）
+== admin 就绪
+== 创建自签证书
+   cert_id=c01cde0a4e57
+== 创建站点 test.local:18543 -> 127.0.0.1:19190
+== 直连 443/自定义端口验证（--resolve 绕过 DNS）
+   响应：hello-from-fnsite-upstream
+== 校验证书 SAN 与签发者
+   subject=CN = test.local, O = fnSite
+   issuer=CN = fnSite \E5\86\85\E7\BD\AE CA, O = fnSite
+   X509v3 Subject Alternative Name: 
+       DNS:test.local, DNS:*.test.local
+== 校验 HSTS 响应头
+   strict-transport-security: max-age=31536000
+== 访问日志
+    2026-12-26T02:29:11 test.local:18543 HEAD / 200 0 ms 127.0.0.1
+    2026-12-26T02:29:11 test.local:18543 GET / 200 1 ms 127.0.0.1
+== 概览与待处理项
+   core_ok: True | listen: [18543]
+   sites: [('test.local', True)]
+   pending: []
+== 快照回滚：改一次配置，再回到改之前
+   回滚后配置恢复为 525，站点仍可访问 ✅
+== 凭据字段校验（扁平 api_token 必须被拒绝）
+   已拒绝并提示字段要放在 fields 里 ✅
+   空 fields 被拒绝并指出缺 api_token ✅
+== 错误提示不串台（站点未知字段不应提凭据 fields）
+   提示正确 ✅
+== 快照不重复（语义未变的写入不留快照）
+   未新增 ✅（3 份）
+== agent 通道（本机 token 写接口）
+   端口 18888，token 前缀 fns_YxTsnkS8…
+== agent dry-run（不落盘）
+   未落盘 ✅
+== agent 幂等 upsert（两次 → 同一条记录）
+   复用同一条记录 ✅
+== agent 不能导出私钥
+   已拒绝（403）✅
+== 关闭 agent 接口后端口应释放
+   已释放 ✅
+== 单级主机名 localhost（fnOS FN Connect 场景）
+   自签证书含 localhost + host=localhost 站点，SNI/Host 均通 ✅
+== 同端口建第二条站点（不同 host，验收第 2 条）
+   同端口两站点并存，Host 各自路由 200 ✅
+== 真冲突仍被拦（同 host 同端口重复，验收第 4 条）
+   真冲突被拦（400）✅
+== localhost 站点可删除、可启停（删除保护已按需求移除）
+   删除可用 ✅
+== UI 首页与静态资源
+   index.html / JS / SPA 回退 均正常
+== state.json 异常条目保护（解析失败回退快照后，保存应告警而非静默抹掉）
+   异常条目被抹掉时留下告警事件 ✅
+== 全部通过 ✅
+SMOKE_EXIT=0
+===== stress-test.sh =====
+== 启动（run = 管理面 + supervisor，core 为子进程）
+   启动后 PID: 21202 21206 
+== 连续 12 次写操作（建站点，逐个换端口避免冲突）
+== 断言 1：进程未重启
+   PID 未变 ✅
+== 断言 2：没有新的「已启动」日志
+   无重启日志 ✅
+== 断言 3：快照一次一条，且滚动裁剪到 10 份
+   10 份 ✅（一次变更一条 + 超出裁剪）
+== 断言 4：最新写入已生效
+   12 个站点 ✅
+全部通过 ✅
+STRESS_EXIT=0
+===== lifecycle-test.sh =====
+== 1) 正常启动 → 应为 2 个进程（run 内含管理面 + core 子进程）
+== 2) kill -TERM 监督进程 → 全部退出
+== 3) kill -9 监督进程（模拟平台强杀）→ 子进程必须自杀
+/tmp/go-scripts/lifecycle-test.sh: line 65: 21277 Killed                  "${BIN}" run >> "${DATA}/lifecycle.log" 2>&1
+   子进程已自行退出 ✅
+== 4) 连开两个 run → 第二个必须被 run.lock 挡住
+   已挡住第二个实例 ✅
+== 5) 反复启停 3 轮，进程数不得累积
+全部通过 ✅
+LIFECYCLE_EXIT=0

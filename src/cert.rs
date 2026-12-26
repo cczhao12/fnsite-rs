@@ -55,7 +55,7 @@ pub fn parse_pem_blocks(input: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
 fn dt_from_unix(ts: i64) -> DateTime<Utc> { DateTime::<Utc>::from_timestamp(ts, 0).unwrap_or_else(Utc::now) }
 fn offset_ts(dt: DateTime<Utc>) -> ::time::OffsetDateTime { ::time::OffsetDateTime::from_unix_timestamp(dt.timestamp()).unwrap() }
 
-fn san_list(cert: &X509Certificate<'_>) -> Vec<String> {
+pub fn san_list(cert: &X509Certificate<'_>) -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(Some(ext)) = cert.subject_alternative_name() {
         for gn in &ext.value.general_names { if let GeneralName::DNSName(d) = gn { out.push((*d).to_string()); } }
@@ -126,7 +126,7 @@ impl<'a> CertManager<'a> {
 
     pub fn root_ca_pem(&self) -> Result<Vec<u8>, String> { Ok(self.ensure_ca()?.0.into_bytes()) }
 
-    fn save(&self, cert_id: &str, chain_pem: &[u8], key_pem: &[u8], names: &[String]) -> Result<CertResult, String> {
+    pub fn save(&self, cert_id: &str, chain_pem: &[u8], key_pem: &[u8], names: &[String]) -> Result<CertResult, String> {
         let blocks = parse_pem_blocks(&String::from_utf8_lossy(chain_pem))?;
         let leaf_der = blocks.iter().find(|(t, _)| t == "CERTIFICATE").map(|(_, d)| d.clone()).ok_or_else(|| "没有找到 PEM 格式的证书".to_string())?;
         let leaf = parse_leaf(&leaf_der)?;

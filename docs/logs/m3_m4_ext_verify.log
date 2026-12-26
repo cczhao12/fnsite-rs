@@ -1,0 +1,8 @@
+CF_CALLS_SO_FAR [('GET', '/client/v4/zones', 'name=example.com&status=active'), ('GET', '/client/v4/zones/z123/dns_records', 'type=TXT&name=_fnsite-selftest.example.com'), ('POST', '/client/v4/zones/z123/dns_records', {'content': 'fnsite-selftest', 'name': '_fnsite-selftest.example.com', 'ttl': 60, 'type': 'TXT'}), ('GET', '/client/v4/zones', 'name=example.com&status=active'), ('GET', '/client/v4/zones/z123/dns_records', 'type=TXT&name=_fnsite-selftest.example.com'), ('DELETE', '/client/v4/zones/z123/dns_records/rec_2_22887', None)]
+PASS 1: Cloudflare 凭据加密存取/脱敏 + test 写后精确清理（保留同 FQDN 其它 token 的 TXT）
+PASS 2: 多上游加权/轮询 LB（U1/U2 交替）与请求体 1MB 上限返回 413
+PASS 3: 路径前缀分流（/api/* -> U2，其余 -> U1）
+PASS 4: IP ACL 黑名单拒绝(403) 与 热更新为白名单放行(200)
+PASS 5: HTTPS WebSocket 透传 echo 双向帧成功 + 连接关闭后记录 status=101 访问日志 + ws:off 返回 400
+PASS 6: agent_issue_per_hour=2 限流（202/202/429）+ 关闭 agent 后端口立即释放
+EXT_VERIFY_ALL_PASS

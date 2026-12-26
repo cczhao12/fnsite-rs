@@ -67,19 +67,21 @@ impl EffectiveConfig {
 pub struct CoreEngine {
     pub active: ArcSwap<EffectiveConfig>,
     pub store: Arc<Store>,
+    pub proxy: std::sync::Arc<crate::proxy::ProxyEngine>,
 }
 
 impl CoreEngine {
     pub fn new(store: Arc<Store>) -> Result<Arc<Self>, String> {
         let (st, _, _) = store.load_with_raw()?;
         let cfg = EffectiveConfig::build(&st, &store.certs_dir())?;
-        write_atomic(&store.logs_dir().join("last-config.json"), &serde_json::to_vec_pretty(&cfg).unwrap(), 0o600)?;
-        Ok(Arc::new(Self { active: ArcSwap::from_pointee(cfg), store }))
+        let proxy = crate::proxy::ProxyEngine::new(store.logs_dir(), store.certs_dir())?;
+        Ok(Arc::new(Self { active: ArcSwap::from_pointee(cfg), store, proxy: std::sync::Arc::new(proxy) }))
     }
 
-    pub fn reload_from_disk(&self) -> Result<CoreResponse, String> {
+    pub async fn reload_from_disk(&self) -> Result<CoreResponse, String> {
         let (st, _, _) = self.store.load_with_raw().map_err(|e| format!("读取状态失败：{}", e))?;
         let cfg = EffectiveConfig::build(&st, &self.store.certs_dir())?;
+        self.proxy.apply_state(&st).await?;
         write_atomic(&self.store.logs_dir().join("last-config.json"), &serde_json::to_vec_pretty(&cfg).unwrap(), 0o600)?;
         self.active.store(Arc::new(cfg));
         Ok(CoreResponse { ok: true, error: String::new(), sites: st.sites.len() as i32, listen: st.enabled_ports() })
@@ -106,6 +108,7 @@ pub fn core_socket_path(data_dir: &Path) -> PathBuf {
 #[cfg(unix)]
 pub async fn run_core_server(store: Arc<Store>, mut stop_rx: watch::Receiver<bool>) -> Result<(), String> {
     let engine = CoreEngine::new(store.clone())?;
+    if let Err(e) = engine.reload_from_disk().await { eprintln!("[fnsite] core 初次加载监听告警：{}", e); }
     let tcp_addr = std::env::var("FNSITE_CORE_ADDR").ok().filter(|s| !s.is_empty());
     if let Some(a) = tcp_addr {
         let ln = tokio::net::TcpListener::bind(&a).await.map_err(|e| format!("监听 {} 失败：{}", a, e))?;
@@ -153,7 +156,7 @@ where R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin {
         }
         let resp = match serde_json::from_str::<CoreRequest>(&line) {
             Ok(req) => match req.cmd.as_str() {
-                "reload" => match eng.reload_from_disk() {
+                "reload" => match eng.reload_from_disk().await {
                     Ok(r) => r,
                     Err(e) => CoreResponse { ok: false, error: e, sites: 0, listen: vec![] },
                 },

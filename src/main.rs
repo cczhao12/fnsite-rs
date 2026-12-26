@@ -46,7 +46,7 @@ fn make_stop_rx() -> (tokio::sync::watch::Sender<bool>, tokio::sync::watch::Rece
     (tx, rx)
 }
 
-async fn run_serve_admin(data_dir: &PathBuf, addr: &str, _prod_hint: bool) -> Result<(), String> {
+async fn run_serve_admin(data_dir: &PathBuf, addr: &str, stop_rx: tokio::sync::watch::Receiver<bool>) -> Result<(), String> {
     let store = Arc::new(Store::new(data_dir)?);
     let secrets = Arc::new(fnsite::secret::Secrets::new(data_dir)?);
     let prod_socket = addr.is_empty() && std::env::var("TRIM_APPDEST").is_ok();
@@ -57,9 +57,8 @@ async fn run_serve_admin(data_dir: &PathBuf, addr: &str, _prod_hint: bool) -> Re
     let app_name = std::env::var("TRIM_APPNAME").unwrap_or_else(|_| "fnsite".into());
     let base_path = if prod_socket { format!("/app/{}", app_name) } else { String::new() };
     let core_endpoint = if let Ok(v) = std::env::var("FNSITE_CORE_ADDR") { if !v.is_empty() { PathBuf::from(v) } else { data_dir.join("core.sock") } } else { data_dir.join("core.sock") };
-    let app = Arc::new(admin::AppState { store, secrets, mutate_mu: tokio::sync::Mutex::new(()), core_endpoint, prod_socket, base_path });
-    let (_tx, rx) = make_stop_rx();
-    admin::serve_admin(app, &effective_addr, rx).await
+    let app = Arc::new(admin::AppState { store, secrets, mutate_mu: tokio::sync::Mutex::new(()), core_endpoint, prod_socket, base_path, jobs: tokio::sync::Mutex::new(std::collections::HashSet::new()), agent_ctl: tokio::sync::Mutex::new(fnsite::m3::AgentCtl::default()), issue_times: tokio::sync::Mutex::new(Vec::new()) });
+    admin::serve_admin(app, &effective_addr, stop_rx).await
 }
 
 #[tokio::main]
@@ -101,7 +100,7 @@ async fn main() {
                         }
                         let addr = opts.addr.clone();
                         let prod_hint = std::env::var("TRIM_APPDEST").is_ok();
-                        let r = run_serve_admin(&dir, &addr, prod_hint).await;
+                        let r = run_serve_admin(&dir, &addr, stop_rx.clone()).await;
                         let _ = stop_tx.send(true);
                         let _ = tokio::time::timeout(std::time::Duration::from_secs(7), sup).await;
                         drop(guard);
@@ -135,7 +134,7 @@ async fn main() {
             let opts = parse_opts(&args[2..]);
             let dir = match resolve_data_dir(&opts.data) { Ok(d) => d, Err(e) => { eprintln!("错误：{}", e); std::process::exit(1); } };
             #[cfg(unix)] { process::parent_watch_enabled(); }
-            run_serve_admin(&dir, &opts.addr, std::env::var("TRIM_APPDEST").is_ok()).await
+            { let (_tx_sig, rx_sig) = make_stop_rx(); run_serve_admin(&dir, &opts.addr, rx_sig).await }
         }
         _ => { eprint!("{}", fnsite_usage()); std::process::exit(2); }
     };

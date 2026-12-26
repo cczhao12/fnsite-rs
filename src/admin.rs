@@ -6,10 +6,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
-use rand_core::{OsRng, RngCore};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -36,13 +33,16 @@ pub struct AppState {
     pub core_endpoint: PathBuf,
     pub prod_socket: bool,
     pub base_path: String,
+    pub jobs: Mutex<std::collections::HashSet<String>>,
+    pub agent_ctl: Mutex<crate::m3::AgentCtl>,
+    pub issue_times: Mutex<Vec<chrono::DateTime<Utc>>>,
 }
 
-fn json_resp(code: StatusCode, v: Value) -> Response {
+pub(crate) fn json_resp(code: StatusCode, v: Value) -> Response {
     (code, Json(v)).into_response()
 }
-fn ok_json(v: Value) -> Response { json_resp(StatusCode::OK, v) }
-fn err_resp(code: StatusCode, msg: impl Into<String>) -> Response { json_resp(code, json!({"error": msg.into()})) }
+pub(crate) fn ok_json(v: Value) -> Response { json_resp(StatusCode::OK, v) }
+pub(crate) fn err_resp(code: StatusCode, msg: impl Into<String>) -> Response { json_resp(code, json!({"error": msg.into()})) }
 
 fn strict_json<T: DeserializeOwned>(body: &[u8], allowed: &[&str]) -> Result<T, String> {
     let val: Value = serde_json::from_slice(body).map_err(|e| format!("请求 JSON 解析失败：{}", e))?;
@@ -128,8 +128,8 @@ async fn auth_mw(AxState(app): AxState<Arc<AppState>>, mut req: Request, next: N
     next.run(req).await
 }
 
-pub fn build_router(app: Arc<AppState>) -> Router {
-    let api = Router::new()
+pub(crate) fn api_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route("/ping", get(ping))
         .route("/overview", get(overview))
         .route("/state", get(get_state))
@@ -139,13 +139,13 @@ pub fn build_router(app: Arc<AppState>) -> Router {
         .route("/sites/{id}", put(site_update).delete(site_delete))
         .route("/sites/{id}/toggle", post(site_toggle))
         .route("/sites/{id}/probe", post(site_probe))
-        .route("/credentials", get(cred_list).post(not_impl_501))
-        .route("/credentials/{id}", put(not_impl_501).delete(not_impl_501))
-        .route("/credentials/{id}/test", post(not_impl_501))
-        .route("/certificates", get(cert_list).post(not_impl_501))
+        .route("/credentials", get(cred_list).post(crate::m3::cred_create))
+        .route("/credentials/{id}", put(crate::m3::cred_update).delete(crate::m3::cred_delete))
+        .route("/credentials/{id}/test", post(crate::m3::cred_test))
+        .route("/certificates", get(cert_list).post(crate::m3::cert_issue))
         .route("/certificates/selfsigned", post(cert_selfsigned))
         .route("/certificates/import", post(cert_import))
-        .route("/certificates/{id}/retry", post(cert_retry))
+        .route("/certificates/{id}/retry", post(crate::m3::cert_retry))
         .route("/certificates/{id}", delete(cert_delete))
         .route("/certificates/{id}/export", get(cert_export))
         .route("/selfca.pem", get(selfca_pem))
@@ -155,7 +155,17 @@ pub fn build_router(app: Arc<AppState>) -> Router {
         .route("/logs/events", get(logs_events))
         .route("/logs/clear", post(logs_clear))
         .route("/settings", put(settings_update))
-        .layer(middleware::from_fn_with_state(app.clone(), auth_mw));
+        .route("/agent", get(crate::m3::agent_state))
+        .route("/agent/rotate", post(crate::m3::agent_rotate))
+        .route("/clientconfig", get(client_config_handler))
+}
+
+async fn client_config_handler(AxState(app): AxState<Arc<AppState>>, req: Request) -> Response {
+    crate::m3::client_config(AxState(app), req).await
+}
+
+pub fn build_router(app: Arc<AppState>) -> Router {
+    let api = api_routes().layer(middleware::from_fn_with_state(app.clone(), auth_mw));
     let mut root = Router::new();
     if app.prod_socket {
         root = root.nest(&format!("{}/api/v1", app.base_path), api);
@@ -163,7 +173,33 @@ pub fn build_router(app: Arc<AppState>) -> Router {
         root = root.nest("/api/v1", api.clone());
         if !app.base_path.is_empty() { root = root.nest(&format!("{}/api/v1", app.base_path), api); }
     }
-    root.with_state(app).layer(axum::extract::DefaultBodyLimit::max(4 << 20))
+    root.fallback(crate::webui::fallback).with_state(app).layer(axum::extract::DefaultBodyLimit::max(4 << 20))
+}
+
+async fn agent_mw(AxState(app): AxState<Arc<AppState>>, mut req: Request, next: Next) -> Response {
+    let h = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let token = h.get(..7).filter(|p| p.eq_ignore_ascii_case("bearer ")).map(|_| h.get(7..).unwrap_or("").trim()).unwrap_or("");
+    if token.is_empty() { return err_resp(StatusCode::UNAUTHORIZED, "缺少 Authorization: Bearer <token>"); }
+    let expected = app.secrets.get_blob("agent-token").ok().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    if expected.is_empty() || !crate::m3::token_eq(&expected, token) {
+        return err_resp(StatusCode::UNAUTHORIZED, "token 不正确（在「设置 → 本机 agent 接口」里重新生成）");
+    }
+    let p = req.uri().path().to_string();
+    if p.contains("/certificates/") && p.ends_with("/export") {
+        let why = "agent 通道不允许导出证书私钥，请在界面里手动导出";
+        let _ = app.store.events.add(&Event::new("agent", "agent.denied", &p, why, "error"));
+        return err_resp(StatusCode::FORBIDDEN, why);
+    }
+    let raw_name = req.headers().get("x-agent-name").and_then(|v| v.to_str().ok()).unwrap_or("unnamed").trim().to_string();
+    let filtered: String = raw_name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
+    let agent_name = if filtered.is_empty() { "unnamed".into() } else { filtered };
+    req.extensions_mut().insert(User { id: "agent".into(), name: format!("agent:{}", agent_name), admin: true });
+    next.run(req).await
+}
+
+pub fn build_agent_router(app: Arc<AppState>) -> Router {
+    let api = api_routes().layer(middleware::from_fn_with_state(app.clone(), agent_mw));
+    Router::new().nest("/api/v1", api).with_state(app).layer(axum::extract::DefaultBodyLimit::max(4 << 20))
 }
 
 async fn ping() -> Response { ok_json(json!({"app": "fnsite", "version": VERSION, "time": Utc::now()})) }
@@ -391,7 +427,6 @@ async fn cred_list(AxState(app): AxState<Arc<AppState>>) -> Response {
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
-async fn not_impl_501() -> Response { err_resp(StatusCode::NOT_IMPLEMENTED, "该功能（ACME 签发 / DNS 凭据 API）在 M3 里程碑提供，当前 M1 请使用自签或导入证书") }
 
 async fn cert_list(AxState(app): AxState<Arc<AppState>>) -> Response {
     match app.store.load() {
@@ -407,19 +442,10 @@ async fn cert_list(AxState(app): AxState<Arc<AppState>>) -> Response {
     }
 }
 
-async fn cert_retry(AxState(app): AxState<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    if let Ok((st, _)) = app.store.load() {
-        if let Some(c) = st.certificates.iter().find(|c| c.id == id) {
-            if c.source != model::SOURCE_ACME { return err_resp(StatusCode::BAD_REQUEST, "只有 ACME 证书可以重试签发"); }
-        }
-    }
-    not_impl_501().await
-}
-
 async fn cert_selfsigned(AxState(app): AxState<Arc<AppState>>, Extension(user): Extension<User>, body: Bytes) -> Response {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct In { name: String, #[serde(default)] names: Vec<String> }
+    struct In { name: String, #[serde(default)] names: Vec<String>, #[serde(default)] publish_share: bool }
     let inp: In = match serde_json::from_slice(&body) { Ok(v) => v, Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("请求格式错误：{}", e)) };
     let names = model::normalize_names(&inp.names);
     if inp.name.trim().is_empty() || names.is_empty() { return err_resp(StatusCode::BAD_REQUEST, "名称与域名都必须填写"); }
@@ -429,7 +455,7 @@ async fn cert_selfsigned(AxState(app): AxState<Arc<AppState>>, Extension(user): 
     let mgr = CertManager { cert_root: &root, secrets: &app.secrets };
     let r = match mgr.self_signed(&id, &names) { Ok(r) => r, Err(e) => return err_resp(StatusCode::BAD_REQUEST, e) };
     let now = Utc::now();
-    let cert = Certificate { id: id.clone(), name: inp.name.clone(), source: model::SOURCE_SELF.into(), names: r.names, credential_id: String::new(), ca: String::new(), status: model::CERT_VALID.into(), not_before: r.not_before, not_after: r.not_after, san_actual: r.san_actual, san_ok: true, publish_share: false, last_error: String::new(), created_at: now, updated_at: now };
+    let cert = Certificate { id: id.clone(), name: inp.name.clone(), source: model::SOURCE_SELF.into(), names: r.names, credential_id: String::new(), ca: String::new(), status: model::CERT_VALID.into(), not_before: r.not_before, not_after: r.not_after, san_actual: r.san_actual, san_ok: true, publish_share: inp.publish_share, last_error: String::new(), created_at: now, updated_at: now };
     match mutate(&app, &user.name, &format!("创建自签证书 {}", cert.name), |st| { st.certificates.push(cert); Ok(()) }).await {
         Ok(_) => { let _ = app.store.events.add(&Event::new(&user.name, "certificate.selfsigned", &inp.name, "", "ok")); ok_json(json!({"id": id, "not_after": r.not_after})) }
         Err((c, e)) => { let _ = std::fs::remove_dir_all(root.join(&id)); err_resp(c, e) }
@@ -439,7 +465,7 @@ async fn cert_selfsigned(AxState(app): AxState<Arc<AppState>>, Extension(user): 
 async fn cert_import(AxState(app): AxState<Arc<AppState>>, Extension(user): Extension<User>, body: Bytes) -> Response {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct In { name: String, cert_pem: String, key_pem: String, #[serde(default)] names: Vec<String> }
+    struct In { name: String, cert_pem: String, key_pem: String, #[serde(default)] names: Vec<String>, #[serde(default)] publish_share: bool }
     let inp: In = match serde_json::from_slice(&body) { Ok(v) => v, Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("请求格式错误：{}", e)) };
     if inp.name.trim().is_empty() || inp.cert_pem.trim().is_empty() || inp.key_pem.trim().is_empty() { return err_resp(StatusCode::BAD_REQUEST, "名称、证书、私钥都必须填写"); }
     let id = util::next_id();
@@ -447,7 +473,7 @@ async fn cert_import(AxState(app): AxState<Arc<AppState>>, Extension(user): Exte
     let mgr = CertManager { cert_root: &root, secrets: &app.secrets };
     let r = match mgr.import(&id, &inp.cert_pem, &inp.key_pem, &inp.names) { Ok(r) => r, Err(e) => return err_resp(StatusCode::BAD_REQUEST, e) };
     let now = Utc::now();
-    let cert = Certificate { id: id.clone(), name: inp.name.clone(), source: model::SOURCE_UPLOAD.into(), names: r.names.clone(), credential_id: String::new(), ca: String::new(), status: model::CERT_VALID.into(), not_before: r.not_before, not_after: r.not_after, san_actual: r.san_actual, san_ok: true, publish_share: false, last_error: String::new(), created_at: now, updated_at: now };
+    let cert = Certificate { id: id.clone(), name: inp.name.clone(), source: model::SOURCE_UPLOAD.into(), names: r.names.clone(), credential_id: String::new(), ca: String::new(), status: model::CERT_VALID.into(), not_before: r.not_before, not_after: r.not_after, san_actual: r.san_actual, san_ok: true, publish_share: inp.publish_share, last_error: String::new(), created_at: now, updated_at: now };
     match mutate(&app, &user.name, &format!("导入证书 {}", cert.name), |st| { st.certificates.push(cert); Ok(()) }).await {
         Ok(_) => { let _ = app.store.events.add(&Event::new(&user.name, "certificate.import", &inp.name, "", "ok")); ok_json(json!({"id": id, "names": r.names, "not_after": r.not_after})) }
         Err((c, e)) => { let _ = std::fs::remove_dir_all(root.join(&id)); err_resp(c, e) }
@@ -518,7 +544,13 @@ async fn snapshot_restore(AxState(app): AxState<Arc<AppState>>, Extension(user):
     ok_json(json!({"ok": true}))
 }
 
-async fn logs_access() -> Response { ok_json(json!({"entries": []})) }
+async fn logs_access(AxState(app): AxState<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(200);
+    let host = q.get("host").map(String::as_str).unwrap_or("");
+    let status = q.get("status").map(String::as_str).unwrap_or("");
+    let entries = crate::proxy::read_access(&app.store.logs_dir(), limit, host, status);
+    ok_json(json!({"entries": entries}))
+}
 
 async fn logs_events(AxState(app): AxState<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Response {
     let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(200);
@@ -544,26 +576,21 @@ async fn logs_clear(AxState(app): AxState<Arc<AppState>>, Extension(user): Exten
     ok_json(json!({"ok": true, "kind": inp.kind, "files": files, "bytes": bytes}))
 }
 
-fn agent_state_json(app: &AppState, st: &model::State) -> Value {
-    let masked = app.secrets.get_blob("agent-token").map(|b| mask(&String::from_utf8_lossy(&b))).unwrap_or_default();
-    json!({"enabled": st.settings.agent_api, "port": st.settings.agent_port, "running": false, "token_masked": masked, "listen_addr": "", "last_error": ""})
-}
-
 async fn settings_update(AxState(app): AxState<Arc<AppState>>, Extension(user): Extension<User>, body: Bytes) -> Response {
     let mut input: Settings = match strict_json(&body, SETTINGS_KEYS) { Ok(s) => s, Err(e) => return err_resp(StatusCode::BAD_REQUEST, e) };
     input.notify.on_fail = input.notify.on_fail || !input.notify.webhook.is_empty();
     let saved = input.clone();
     let mut token_once = String::new();
     if input.agent_api && app.secrets.get_blob("agent-token").is_err() {
-        let mut raw = [0u8; 32]; OsRng.fill_bytes(&mut raw);
-        token_once = format!("fns_{}", URL_SAFE_NO_PAD.encode(raw));
+        token_once = crate::m3::new_token();
         if app.secrets.put_blob("agent-token", token_once.as_bytes()).is_err() { token_once.clear(); }
     }
     match mutate(&app, &user.name, "修改设置", |st| { st.settings = input; Ok(()) }).await {
         Ok(_) => {
             let _ = app.store.events.add(&Event::new(&user.name, "settings.update", "", "", "ok"));
+            crate::m3::reconcile_agent(app.clone()).await;
             let (st, _) = app.store.load().unwrap_or_default();
-            let mut resp = json!({"settings": saved, "agent": agent_state_json(&app, &st)});
+            let mut resp = json!({"settings": saved, "agent": crate::m3::agent_state_json(&app, &st).await});
             if !token_once.is_empty() { resp["agent_token"] = json!(token_once); resp["warning"] = json!("这串 token 只显示这一次，请立刻保存"); }
             ok_json(resp)
         }
@@ -601,6 +628,7 @@ impl axum::serve::Listener for RootOnlyListener {
 
 pub async fn serve_admin(app: Arc<AppState>, addr: &str, mut stop_rx: watch::Receiver<bool>) -> Result<(), String> {
     let router = build_router(app.clone());
+    { let app_bg = app.clone(); tokio::spawn(async move { crate::m3::reconcile_agent(app_bg.clone()).await; crate::maint::spawn_maintenance(app_bg); }); }
     if !addr.is_empty() {
         let ln = tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("监听 {} 失败：{}", addr, e))?;
         axum::serve(ln, router).with_graceful_shutdown(async move { let _ = stop_rx.changed().await; }).await.map_err(|e| e.to_string())?;
