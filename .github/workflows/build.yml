@@ -1,0 +1,81 @@
+name: build
+
+# 自用并行测试包流水线：只编译 + 跑原版三脚本验收 + fnpack --nosign 打包成 artifact，绝不创建 Release。
+# 产物 appname=fnsite-rs，可与 NAS 上已安装的正式版 fnsite 并存（共享目录也用独立的 fnsite-rs/certs）。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FNPACK_VERSION: '1.3.3'
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 stable Rust 与 musl 工具链
+        run: |
+          rustup toolchain install stable --profile minimal --target "${TARGET}"
+          rustup default stable
+          rustc --version
+          sudo apt-get update
+          sudo apt-get install -y musl-tools python3 curl
+
+      # 仓库 .cargo/config.toml 为国内 rsproxy 镜像替换，GitHub runner 直连 crates.io 更稳，CI 内临时移走（--locked 不受影响）
+      - name: 恢复官方 crates.io 源
+        run: mv .cargo/config.toml "${RUNNER_TEMP}/cargo-config.toml.bak"
+
+      - name: 运行单元测试（musl）
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo test --locked --target "${TARGET}" --lib
+
+      - name: 编译 release musl 静态二进制
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo build --locked --release --target "${TARGET}"
+          mkdir -p build
+          cp "target/${TARGET}/release/fnsite" build/fnsite
+          chmod +x build/fnsite
+          ./build/fnsite version
+
+      # 脚本未改一字，与 Go 版验收标准完全一致
+      - name: 原版 smoke 验收
+        run: bash scripts/smoke.sh 18543
+
+      - name: 原版 stress 验收（热加载不重启 + 快照滚动 10 份）
+        run: bash scripts/stress-test.sh "$(pwd)/build/fnsite"
+
+      - name: 原版 lifecycle 验收（信号退出 / 孤儿自退 / 防双实例）
+        run: bash scripts/lifecycle-test.sh "$(pwd)/build/fnsite"
+
+      - name: 下载官方 fnpack（飞牛官方源，Linux amd64）
+        run: |
+          curl -fsSL -o "${RUNNER_TEMP}/fnpack" \
+            "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VERSION}-linux-amd64"
+          chmod +x "${RUNNER_TEMP}/fnpack"
+          "${RUNNER_TEMP}/fnpack" --version || true
+
+      - name: 打出并行测试包 fnsite-rs（--nosign 未签名，自用）
+        run: |
+          FNPACK="${RUNNER_TEMP}/fnpack" APP_NAME=fnsite-rs bash scripts/package-fpk.sh "$(pwd)/build/fnsite" 0.1.0
+          sha256sum dist/*.fpk | tee dist/SHA256SUMS.txt
+
+      - name: 上传 artifact（仅 fnsite-rs 包，不建 Release）
+        uses: actions/upload-artifact@v4
+        with:
+          name: fnsite-rs-x86
+          path: |
+            dist/fnsite-rs_*.fpk
+            dist/SHA256SUMS.txt
+          retention-days: 7
