@@ -401,6 +401,21 @@ async fn order_problem_summary(order: &mut instant_acme::Order) -> String {
     if parts.is_empty() { "CA 未返回更具体的错误详情".into() } else { parts.join(" | ") }
 }
 
+/// 构造 ACME finalize 用的 PKCS#10 CSR（DER）。
+/// 注意：rcgen 的 `CertificateParams::new` 只填 SAN，默认 DN 是 `CN=rcgen self signed cert`（含空格），
+/// Let's Encrypt Boulder 会把非空 CN 当域名做合法性校验并直接报 rejectedIdentifier。
+/// 因此显式重建 DN，CN 取第一个非泛域名（无则兜底第一个域名），SAN 保持完整列表。
+fn build_acme_csr_der(names: &[String], key_pair: &rcgen::KeyPair) -> Result<Vec<u8>, String> {
+    let first_non_wild = names.iter().find(|n| !n.starts_with("*.")).or_else(|| names.first())
+        .ok_or_else(|| "证书域名列表为空，无法生成 CSR".to_string())?;
+    let mut params = rcgen::CertificateParams::new(names.to_vec()).map_err(|e| format!("构造 CSR 域名参数失败：{}", e))?;
+    let mut dn = rcgen::DistinguishedName::new();
+    dn.push(rcgen::DnType::CommonName, first_non_wild.as_str());
+    params.distinguished_name = dn;
+    let csr = params.serialize_request(key_pair).map_err(|e| format!("生成 CSR 失败：{}", e))?;
+    Ok(csr.der().as_ref().to_vec())
+}
+
 /// 判断磁盘上该证书是否仍有一张在有效期内且私钥齐全的好证书（用于重签失败时保护在用证书）。
 pub fn usable_existing_cert(cert_root: &std::path::Path, cert_id: &str, now_ts: i64) -> bool {
     let dir = cert_root.join(cert_id);
@@ -459,10 +474,8 @@ async fn do_issue(app: &Arc<AppState>, cert_id: &str, cert: &Certificate, cred_f
         }
 
         let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(|e| format!("生成证书私钥失败：{}", e))?;
-        let params = rcgen::CertificateParams::new(cert.names.clone()).map_err(|e| format!("构造 CSR 域名参数失败：{}", e))?;
-        let csr = params.serialize_request(&key_pair).map_err(|e| format!("生成 CSR 失败：{}", e))?;
-        let csr_der: &[u8] = csr.der().as_ref();
-        order.finalize_csr(csr_der).await.map_err(|e| format!("提交 CSR 失败：{}", e))?;
+        let csr_der = build_acme_csr_der(&cert.names, &key_pair)?;
+        order.finalize_csr(&csr_der).await.map_err(|e| format!("提交 CSR 失败：{}", e))?;
         let chain_pem = order.poll_certificate(&RetryPolicy::new().initial_delay(Duration::from_secs(3)).timeout(Duration::from_secs(120))).await.map_err(|e| format!("下载证书链失败：{}", e))?;
 
         // CertManager::save 内部先做 SAN 全量核对（缺一即报错且不写文件），再原子落盘 fullchain/privkey
@@ -674,6 +687,39 @@ mod tests {
         // do_issue 失败路径同样执行统一清理（从未 set_ready）
         assert!(cleanup_written_txts(&ops, &targets).await.is_empty());
         assert!(ops.st.lock().unwrap().records["_acme-challenge.example.com"].is_empty(), "传播超时失败后残留 TXT 必须清空");
+    }
+
+    #[test]
+    fn acme_csr_cn_is_domain_and_san_complete() {
+        use x509_parser::prelude::*;
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        // 泛域名排在最前时，CN 也必须选非泛域名，不能带 rcgen 默认占位字符串
+        let names = vec!["*.staging-test.example.com".to_string(), "staging-test.example.com".to_string(), "www.staging-test.example.com".to_string()];
+        let der = build_acme_csr_der(&names, &kp).unwrap();
+        let (_, csr) = x509_parser::certification_request::X509CertificationRequest::from_der(&der).unwrap();
+        let subj = &csr.certification_request_info.subject;
+        let cn = subj.iter_common_name().next().unwrap().as_str().unwrap().to_string();
+        assert_eq!(cn, "staging-test.example.com");
+        assert!(!format!("{:?}", subj).contains("rcgen self signed cert"));
+        let mut sans = Vec::new();
+        assert!(!der.windows(b"rcgen self signed cert".len()).any(|w| w == b"rcgen self signed cert"), "CSR DER 中不得再出现 rcgen 默认 CN");
+        if let Some(exts) = csr.requested_extensions() {
+            for ext in exts {
+                if let x509_parser::extensions::ParsedExtension::SubjectAlternativeName(san) = ext {
+                    for gn in &san.general_names {
+                        if let x509_parser::prelude::GeneralName::DNSName(d) = gn { sans.push(d.to_string()); }
+                    }
+                }
+            }
+        }
+        sans.sort();
+        let mut expected = names.clone(); expected.sort();
+        assert_eq!(sans, expected, "CSR SAN 必须包含全部申请域名");
+        assert!(build_acme_csr_der(&[], &kp).is_err(), "空域名列表应报错而不是 panic");
+        // 纯泛域名兜底：CN 取第一个泛域名本身（合法 DNS 名）
+        let der2 = build_acme_csr_der(&["*.only-wild.example".to_string()], &kp).unwrap();
+        let (_, csr2) = x509_parser::certification_request::X509CertificationRequest::from_der(&der2).unwrap();
+        assert_eq!(csr2.certification_request_info.subject.iter_common_name().next().unwrap().as_str().unwrap(), "*.only-wild.example");
     }
 
     #[test]
