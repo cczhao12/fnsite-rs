@@ -9,7 +9,7 @@ pub mod secret;
 pub mod store;
 pub mod util;
 
-pub const VERSION: &str = "0.1.0-rs.m4";
+pub const VERSION: &str = "2.0.0";
 pub mod dns;
 pub mod m3;
 pub mod maint;

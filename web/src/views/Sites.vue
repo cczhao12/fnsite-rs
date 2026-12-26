@@ -149,27 +149,39 @@ async function runProbe(s: any) {
 <template>
   <div class="card">
     <div class="card-head">
-      <h2 class="grow">站点（{{ sites.length }}）</h2>
-      <button class="primary" @click="openCreate">新建站点</button>
+      <div>
+        <h2 class="grow">站点管理（{{ sites.length }}）</h2>
+        <p class="small muted" style="margin: 2px 0 0">SNI / Host 精确分流 · 保存即热加载不重启</p>
+      </div>
+      <button class="primary" @click="openCreate">＋ 新建站点</button>
     </div>
     <p v-if="err" class="small" style="color: var(--danger)">{{ err }}</p>
     <div v-if="!sites.length" class="empty">还没有站点。</div>
-    <div v-for="s in sites" :key="s.id" class="card" style="margin-bottom: 10px">
-      <div class="card-head">
+    <div v-for="s in sites" :key="s.id" class="site-item">
+      <div class="site-item-top">
         <Toggle :model-value="s.enabled" @update:model-value="toggle(s)" />
-        <span class="mono" style="font-size: 15px">{{ s.host }}<span class="muted">:{{ s.port }}</span></span>
+        <span class="site-item-host mono">{{ s.host }}<span class="muted" style="font-weight: 400">:{{ s.port }}</span></span>
+        <span class="badge" :class="s.enabled ? 'ok' : 'off'">{{ s.enabled ? '已启用' : '已停用' }}</span>
+        <span class="tag blue">{{ s.tls?.mode === 'pinned' ? '指定证书' : '自动匹配证书' }}</span>
         <span v-if="isInternal(s)" class="badge warn" title="系统流量依赖：fnOS FN Connect 等本地跳按此 Host 路由，删除会导致外部链路下线">系统流量依赖</span>
-        <span class="spacer" style="flex: 1" />
-        <button class="ghost" @click="runProbe(s)">测上游</button>
-        <button class="ghost" @click="openEdit(s)">编辑</button>
-        <button class="ghost danger" @click="remove(s)">删除</button>
       </div>
-      <p class="small muted mono" style="margin: 0">
-        → {{ (s.upstreams || []).map((u: any) => u.url).join(' , ') }}
-        <span v-if="s.routes?.length"> · 路径分流 {{ s.routes.length }} 条</span>
-        <span v-if="s.tls?.mode === 'pinned'"> · 绑定证书</span>
-        <span v-if="s.acl?.cidrs?.length"> · IP 限制 {{ s.acl.cidrs.length }} 条</span>
-      </p>
+      <div class="site-item-meta">
+        <div>
+          <div class="mono">→ {{ (s.upstreams || []).map((u: any) => u.url).join(' , ') }}</div>
+          <div style="margin-top: 4px">
+            <span v-if="s.http_port">HTTP :{{ s.http_port }} → </span>
+            <span v-if="s.hsts" class="tag">HSTS</span>
+            <span v-if="s.ws !== 'off'" class="tag">WebSocket</span>
+            <span v-if="s.routes?.length" class="tag">路径分流 {{ s.routes.length }} 条</span>
+            <span v-if="s.acl?.cidrs?.length" class="tag">IP {{ s.acl.mode === 'deny' ? '黑名单' : '白名单' }} {{ s.acl.cidrs.length }} 条</span>
+          </div>
+        </div>
+        <div style="display: flex; gap: 4px">
+          <button class="ghost" @click="runProbe(s)">测上游</button>
+          <button class="ghost" @click="openEdit(s)">编辑</button>
+          <button class="ghost danger" @click="remove(s)">删除</button>
+        </div>
+      </div>
     </div>
   </div>
 

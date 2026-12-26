@@ -194,41 +194,65 @@ function days(d: any): number {
 function cls(d: number) {
   return d < 0 ? 'err' : d <= 7 ? 'err' : d <= 30 ? 'warn' : 'ok'
 }
+function barPct(c: any) {
+  const d = days(c.not_after)
+  if (!c.not_after || isNaN(d)) return 5
+  return Math.max(4, Math.min(100, Math.round((d / 90) * 100)))
+}
 </script>
 
 <template>
   <div class="card">
-    <div class="card-head">
-      <h2 class="grow">证书（{{ certs.length }}）</h2>
-      <button @click="openAcme">申请</button>
-      <button @click="showNew = 'import'">导入</button>
-      <button @click="showNew = 'self'">自签</button>
+    <div class="card-head" style="flex-wrap: wrap">
+      <div style="flex: 1; min-width: 160px">
+        <h2 class="grow">证书管理（{{ certs.length }}）</h2>
+        <p class="small muted" style="margin: 2px 0 0">到期前 30 天自动续期 · 续签失败保留在用旧证书</p>
+      </div>
+      <div style="display: flex; gap: 6px; flex-wrap: wrap">
+        <button class="primary" @click="openAcme">＋ 申请证书</button>
+        <button @click="showNew = 'import'">导入 PEM</button>
+        <button @click="showNew = 'self'">内置 CA 自签</button>
+      </div>
     </div>
     <p v-if="err" class="small" style="color: var(--danger)">{{ err }}</p>
     <div v-if="!certs.length" class="empty">还没有证书。</div>
-    <div v-for="c in certs" :key="c.id" class="card" style="margin-bottom: 10px">
-      <div class="card-head">
-        <span class="mono" style="font-size: 15px">{{ c.name }}</span>
+    <div v-for="c in certs" :key="c.id" class="cert-card-20">
+      <div class="card-head" style="margin-bottom: 4px">
+        <span class="cert-cn mono">🔐 {{ c.name }}</span>
         <span class="badge" :class="c.status === 'valid' ? 'ok' : c.status === 'error' ? 'err' : 'warn'">
-          {{ c.status === 'valid' ? '有效' : c.status === 'error' ? '失败' : '签发中' }}
+          {{ c.status === 'valid' ? '● 有效' : c.status === 'error' ? '签发失败' : '签发中' }}
         </span>
-        <span class="spacer" style="flex: 1" />
-        <button v-if="c.source === 'acme'" class="ghost" @click="retry(c)">重试</button>
-        <button class="ghost" @click="exportCert(c)">导出</button>
-        <button class="ghost danger" @click="removeCert(c)">删除</button>
+        <span class="tag">{{ c.source === 'acme' ? 'DNS-01 自动签发' : c.source === 'import' ? 'PEM 导入' : '本地自签' }}</span>
       </div>
-      <p class="small mono" style="margin: 0">申请：{{ (c.names || []).join(', ') }}</p>
-      <p class="small mono" style="margin: 0" :style="c.san_ok ? '' : 'color: var(--danger)'">
-        实际：{{ (c.san_actual || []).join(', ') || '（尚未签发）' }} {{ c.san_ok ? '' : ' ← SAN 不完整' }}
-      </p>
-      <p class="small muted" style="margin: 0">
-        <span v-if="c.not_after">到期 {{ new Date(c.not_after).toLocaleString() }} </span>
+      <div class="sans-list">
+        <span v-for="n in (c.san_actual?.length ? c.san_actual : c.names)" :key="n" class="tag blue mono">{{ n }}</span>
+        <span class="badge" :class="c.san_ok ? 'ok' : 'warn'" style="margin-left: 2px">{{ c.san_ok ? 'SAN 完整' : 'SAN 未核对/不全' }}</span>
+      </div>
+      <div class="small muted" style="display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px">
+        <span>{{ c.not_after ? '到期 ' + new Date(c.not_after).toLocaleString() : '尚未签出证书文件' }}</span>
         <span v-if="c.not_after" class="badge" :class="cls(days(c.not_after))">剩 {{ days(c.not_after) }} 天</span>
-        <span v-if="c.job"> · {{ c.job }}</span>
-        <span v-if="c.last_error" style="color: var(--danger)"> · {{ c.last_error }}</span>
-      </p>
+      </div>
+      <div v-if="c.not_after" class="bar"><i :class="cls(days(c.not_after)) === 'ok' ? 'green' : cls(days(c.not_after))" :style="{ width: barPct(c) + '%' }" /></div>
+      <div class="site-item-meta" style="margin-top: 10px">
+        <div style="min-width: 0; overflow-wrap: anywhere">
+          <span v-if="c.job">任务：{{ c.job }} </span>
+          <span v-if="c.last_error" style="color: var(--danger)">{{ c.last_error }}</span>
+          <span v-else-if="c.status === 'valid'" class="small muted">自动续期窗口：到期前 30 天 · 导出私钥需二次确认并审计</span>
+        </div>
+        <div style="display: flex; gap: 4px; flex: none">
+          <button v-if="c.source === 'acme'" class="ghost" @click="retry(c)">重试</button>
+          <button class="ghost" @click="exportCert(c)">导出</button>
+          <button class="ghost danger" @click="removeCert(c)">删除</button>
+        </div>
+      </div>
     </div>
-    <p class="small"><a :href="selfCAURL">下载内置根证书（自签证书用）</a></p>
+    <div class="flow-steps" style="margin-top: 12px">
+      <div class="flow-step"><span class="muted">1 · 写记录</span><b>写入全部 TXT</b><span class="muted">同名多值完整写入</span></div>
+      <div class="flow-step"><span class="muted">2 · 查传播</span><b>权威 NS 确认</b><span class="muted">确认生效后再验证</span></div>
+      <div class="flow-step"><span class="muted">3 · 签发</span><b>CSR + SAN 核对</b><span class="muted">缺一即报错不落盘</span></div>
+      <div class="flow-step"><span class="muted">4 · 收尾</span><b>自动清理 TXT</b><span class="muted">成功失败都清理</span></div>
+    </div>
+    <p class="small" style="margin: 12px 0 0"><a :href="selfCAURL">下载内置根证书（自签证书用）</a></p>
   </div>
 
   <div class="card">

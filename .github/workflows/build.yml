@@ -1,7 +1,7 @@
 name: build
 
-# 自用并行测试包流水线：只编译 + 跑原版三脚本验收 + fnpack --nosign 打包成 artifact，绝不创建 Release。
-# 产物 appname=fnsite-rs，可与 NAS 上已安装的正式版 fnsite 并存（共享目录也用独立的 fnsite-rs/certs）。
+# fnSite 2.0 正式替换包流水线：编译纯静态 musl + 跑原版三脚本验收 + fnpack --nosign 打包正式 appname=fnsite。
+# 仅上传 GitHub Actions artifact 供安装，不创建公开 Release。
 on:
   push:
     branches: [main]
@@ -38,10 +38,10 @@ jobs:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: cargo test --locked --target "${TARGET}" --lib
 
+      # 只用 musl-gcc 编译 C 依赖，不覆盖 LINKER，保证产出 Rust 自包含的纯静态 static-pie 二进制
       - name: 编译 release musl 静态二进制
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
           cargo build --locked --release --target "${TARGET}"
           mkdir -p build
@@ -66,16 +66,16 @@ jobs:
           chmod +x "${RUNNER_TEMP}/fnpack"
           "${RUNNER_TEMP}/fnpack" --version || true
 
-      - name: 打出并行测试包 fnsite-rs（--nosign 未签名，自用）
+      - name: 打出正式替换包 fnsite 2.0.0（--nosign 未签名，自用）
         run: |
-          FNPACK="${RUNNER_TEMP}/fnpack" APP_NAME=fnsite-rs bash scripts/package-fpk.sh "$(pwd)/build/fnsite" 0.1.0
+          FNPACK="${RUNNER_TEMP}/fnpack" APP_NAME=fnsite bash scripts/package-fpk.sh "$(pwd)/build/fnsite" 2.0.0
           sha256sum dist/*.fpk | tee dist/SHA256SUMS.txt
 
-      - name: 上传 artifact（仅 fnsite-rs 包，不建 Release）
+      - name: 上传 artifact（正式 fnsite 2.0.0 安装包，不建 Release）
         uses: actions/upload-artifact@v4
         with:
-          name: fnsite-rs-x86
+          name: fnsite-2.0.0-x86
           path: |
-            dist/fnsite-rs_*.fpk
+            dist/fnsite_2.0.0_x86.fpk
             dist/SHA256SUMS.txt
-          retention-days: 7
+          retention-days: 30

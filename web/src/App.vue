@@ -6,6 +6,7 @@ import Certs from './views/Certs.vue'
 import Logs from './views/Logs.vue'
 import Settings from './views/Settings.vue'
 import { api } from './api'
+import logoUrl from './assets/logo.png'
 
 const tab = ref('overview')
 const tick = ref(0)
@@ -41,11 +42,17 @@ onMounted(async () => {
 
 <template>
   <div class="app">
-    <div class="topbar">
-      <span class="title">HTTPS 网关</span>
-      <span class="spacer" />
-      <span class="small muted mono">{{ version }}</span>
-      <button class="ghost" @click="tick += 1">刷新</button>
+    <div class="brand-bar">
+      <img class="brand-logo" :src="logoUrl" alt="fnSite" />
+      <div>
+        <div class="brand-title"><h1>fnSite</h1><span class="badge-20">2.0</span></div>
+        <div class="brand-sub">飞牛 NAS HTTPS 安全网关 · 单端口 SNI 智能分流</div>
+      </div>
+      <div class="spacer" style="flex: 1" />
+      <div class="brand-right">
+        <span class="small muted mono">{{ version ? 'v' + version : 'v2.0.0' }}</span>
+        <button class="ghost" @click="tick += 1">↻ 刷新</button>
+      </div>
     </div>
 
     <div class="tabs">
