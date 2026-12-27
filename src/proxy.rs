@@ -501,8 +501,17 @@ async fn handle_request(
         let mut req = req;
         match open_ws_tunnel(&up_url, &method_m, &uri_s, &req, &raw_host, &remote_ip, is_tls).await {
             Ok((mut up, status, headers)) => {
+                // Connection / Upgrade 属于 hop-by-hop，普通响应要过滤；但 101 握手必须把它们回传给客户端，
+                // 否则 Chrome 校验失败会立刻断开，表现为页面一直「连接中」、WebSocket 每 3 秒重连一次。
+                let up_proto = headers.iter().find(|(k, _)| k == header::UPGRADE).map(|(_, v)| v.clone())
+                    .or_else(|| req.headers().get(header::UPGRADE).cloned())
+                    .unwrap_or_else(|| HeaderValue::from_static("websocket"));
                 let mut builder = axum::response::Response::builder().status(status);
                 for (k, v) in headers { if !is_hop(&k) { builder = builder.header(k, v); } }
+                if status == StatusCode::SWITCHING_PROTOCOLS {
+                    builder = builder.header(header::CONNECTION, "Upgrade");
+                    builder = builder.header(header::UPGRADE, up_proto);
+                }
                 let resp = builder.body(axum::body::Body::empty()).unwrap();
                 if status != StatusCode::SWITCHING_PROTOCOLS {
                     drop(up); drop(active_guard);
